@@ -1,0 +1,29 @@
+# policy/riza.te
+# Phase 4: The bare minimum so auditd doesn't scream at us.
+policy_module(riza, 1.0)
+
+require {
+    type unconfined_t;
+    class chr_file { read write open ioctl map };
+    class sock_file { create write unlink setattr };
+    class unix_stream_socket { connectto };
+}
+
+# Define our types
+type rizapackaged_t;
+type riza_compositor_t;
+type rzpm_t;
+type android_app_t;
+type riza_broker_sock_t;
+type riza_prop_file_t;
+type riza_data_file_t;
+
+# Allow apps to talk to Binder
+allow android_app_t unconfined_t:chr_file { read write open ioctl map };
+
+# Allow IPC via broker
+allow android_app_t riza_broker_sock_t:sock_file write;
+allow android_app_t rizapackaged_t:unix_stream_socket connectto;
+
+# Allow compositor to touch DRM
+allow riza_compositor_t unconfined_t:chr_file { read write ioctl map };

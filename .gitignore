@@ -1,0 +1,24 @@
+# Build artifacts (The forbidden binaries)
+build/
+*.o
+*.so
+*.elf
+*.bin
+*.img
+
+# Logs and crashes (Evidence of our sins)
+*.log
+test/logs/
+
+# Fake Android / Riza runtime states
+/run/
+/var/
+/android/
+
+# IDEs and OS junk
+.vscode/
+.idea/
+.DS_Store
+
+# Test payloads
+*.apk

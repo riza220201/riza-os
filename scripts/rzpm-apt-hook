@@ -1,0 +1,146 @@
+#!/bin/bash
+# scripts/rzpm-apt-hook
+# ===========================================================================
+# RIZA OS – DPKG/APT HOOK
+# Intercepts Debian package installations and notifies the Riza Package Broker.
+# We are the TSA of package management. Nobody gets through without a check.
+#
+# Install: copy to /usr/lib/riza/apt-hook (make executable)
+# Activate: /etc/dpkg/dpkg.cfg.d/riza-hook must contain:
+#   post-invoke="/usr/lib/riza/apt-hook"
+#
+# Called by dpkg with various env vars set, most importantly:
+#   DPKG_MAINTSCRIPT_PACKAGE – the package being processed
+# ===========================================================================
+
+set -euo pipefail
+
+RZPM_APT_HELPER="/usr/bin/rzpm-apt-helper"
+BROKER_SOCK="/run/riza/broker.sock"
+LOG_TAG="[RZPM-APT-HOOK]"
+
+log() {
+    echo "$LOG_TAG $*" >&2
+    logger -t "rzpm-apt-hook" "$*" 2>/dev/null || true
+}
+
+# ----------------------------------------------------------------
+# Check if the broker is alive before doing anything.
+# We don't fail hard if it's down – Debian package management must
+# continue even if Riza is having an existential crisis.
+# ----------------------------------------------------------------
+broker_alive() {
+    [[ -S "$BROKER_SOCK" ]] && return 0
+    log "WARNING: Broker socket not found at $BROKER_SOCK (broker down?)"
+    return 1
+}
+
+# ----------------------------------------------------------------
+# send_to_broker – pipe a command to the broker and get reply
+# Returns 0 if reply starts with OK, 1 otherwise
+# ----------------------------------------------------------------
+send_to_broker() {
+    local cmd="$1"
+    local reply
+
+    if ! reply=$(echo "$cmd" | socat -t 5 UNIX-CONNECT:"$BROKER_SOCK" STDIO 2>/dev/null); then
+        log "ERROR: Failed to communicate with broker for: $cmd"
+        return 1
+    fi
+
+    if [[ "$reply" == OK* ]]; then
+        return 0
+    else
+        log "Broker responded: $reply"
+        return 1
+    fi
+}
+
+# ----------------------------------------------------------------
+# Main logic – called by dpkg post-invoke hook.
+#
+# dpkg calls us for EVERY package it just processed, but we only
+# care about packages with state 'installed' or 'config-files'.
+# We iterate through all recently-configured packages.
+# ----------------------------------------------------------------
+
+if ! broker_alive; then
+    log "Broker not running – skipping Riza package registration"
+    exit 0
+fi
+
+if [[ ! -x "$RZPM_APT_HELPER" ]]; then
+    log "WARNING: rzpm-apt-helper not found at $RZPM_APT_HELPER – skipping"
+    exit 0
+fi
+
+log "APT hook triggered. Interrogating recently installed packages..."
+
+# Get list of packages that dpkg just processed.
+# dpkg sets DPKG_MAINTSCRIPT_PACKAGE for maintainer scripts,
+# but for post-invoke hooks we need to check the dpkg journal/status.
+# We look for packages that were recently installed (modified in last 60s).
+recently_installed() {
+    dpkg-query -W -f='${Package} ${Status}\n' 2>/dev/null \
+        | awk '$3 == "installed" {print $1}' \
+        | while read -r pkg; do
+            # Check if the dpkg info directory was touched recently
+            info_file="/var/lib/dpkg/info/${pkg}.list"
+            if [[ -f "$info_file" ]]; then
+                # Check if file was modified in last 120 seconds
+                if find "$info_file" -newer /var/lib/dpkg/lock -maxdepth 0 \
+                   2>/dev/null | grep -q .; then
+                    echo "$pkg"
+                fi
+            fi
+        done
+}
+
+# If called with a specific package via DPKG_MAINTSCRIPT_PACKAGE, use that.
+if [[ -n "${DPKG_MAINTSCRIPT_PACKAGE:-}" ]]; then
+    pkgs=("$DPKG_MAINTSCRIPT_PACKAGE")
+else
+    # Otherwise, scan recently-installed packages
+    mapfile -t pkgs < <(recently_installed)
+fi
+
+if [[ ${#pkgs[@]} -eq 0 ]]; then
+    log "No recently installed packages to process."
+    exit 0
+fi
+
+overall_rc=0
+
+for pkg in "${pkgs[@]}"; do
+    [[ -z "$pkg" ]] && continue
+
+    log "Processing package: $pkg"
+
+    # Step 1: PRE-CHECK – ask broker if any Android package conflicts with
+    # files this Linux package will install. We do this using the C helper
+    # which reads the dpkg file list and sends CHECK then REGISTER.
+    if ! "$RZPM_APT_HELPER" --check "$pkg"; then
+        log "CONFLICT DETECTED for package '$pkg' with Android packages!"
+        log "Aborting – remove conflicting Android package first."
+        # We cannot abort a post-invoke hook (dpkg already installed it).
+        # The right time to abort is a pre-install hook.
+        # For Phase 3 we warn loudly and mark it as conflicted in the broker.
+        overall_rc=1
+        continue
+    fi
+
+    # Step 2: REGISTER – tell broker about this package and its files
+    if ! "$RZPM_APT_HELPER" --register "$pkg"; then
+        log "WARNING: Failed to register '$pkg' with broker (non-fatal)"
+        # Non-fatal: package is installed, broker tracking is best-effort
+    else
+        log "Registered '$pkg' with Riza Package Broker"
+    fi
+done
+
+if [[ $overall_rc -ne 0 ]]; then
+    log "WARNING: Some packages had conflicts. Check /var/log/riza/conflicts.log"
+fi
+
+log "APT hook complete."
+exit $overall_rc

@@ -1,0 +1,2 @@
+policy/riza_file_contexts/run/riza/broker.sock       u:object_r:riza_broker_sock_t:s0/run/riza/properties(/.)?   u:object_r:riza_prop_file_t:s0
+/var/lib/riza(/.)?          u:object_r:riza_data_file_t:s0/usr/sbin/rizapackaged       u:object_r:rizapackaged_t:s0/usr/bin/riza-compositor     u:object_r:riza_compositor_t:s0
